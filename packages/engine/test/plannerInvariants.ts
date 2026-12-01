@@ -58,7 +58,9 @@ function check(i: PlanInput, a: Action): void {
   // P1: never re-push the taken path.
   if (p1) {
     expect(a.row).toBe("P1");
-    expect(a.type === "ADOPT" || a.type === "KEEP_BOTH").toBe(true);
+    // D18: config JSON merges into the holder (an update of P's fileId at base P.seq, not a new push).
+    const merge = a.type === "MERGE" && i.configJson && a.strategy === "json" && a.fileId === P!.fileId && a.base === P!.seq;
+    expect(a.type === "ADOPT" || a.type === "KEEP_BOTH" || merge).toBe(true);
   } else expect(a.row).not.toBe("P1");
   // Conflict rows push the resolved path with base = R.seq.
   if (!p1 && B && R && !R.deleted && R.seq > B.version && L && (L.hash !== B.hash || L.path !== B.path)) {
@@ -78,8 +80,8 @@ function check(i: PlanInput, a: Action): void {
     expect(L === null && B?.hasBase).toBeTruthy();
   }
   if ((a.type === "PUSH_PUT" || a.type === "PUSH_CREATE") && a.source === "local") expect(L).not.toBeNull();
-  // A push or merge after a conflict row is against R's identity (CAS on R's head).
-  if (a.type === "MERGE") expect(a.fileId).toBe(R?.fileId);
+  // A push or merge after a conflict row is against R's identity (CAS on R's head); P1 (D18) against P's.
+  if (a.type === "MERGE") expect(a.fileId).toBe(p1 ? P?.fileId : R?.fileId);
   // An action that puts a different fileId at a path our entry holds must name the entry in `replaces`.
   const own = i.entry?.fileId;
   if (own && L) {

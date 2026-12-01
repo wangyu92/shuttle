@@ -163,6 +163,15 @@ function decidePathTaken(i: PlanInput, L: LocalState, P: RemoteHead): Action {
     if (own) a.replaces = own;
     return withPre(a, L.path, P.path);
   }
+  if (i.configJson) {
+    // D18: config JSON is merged, not copied, as in N4. A new device scans before its first connect
+    // and journals creates for its own app.json etc.; the server answers path-taken for each.
+    const a: Action = {
+      type: "MERGE", row: "P1", strategy: "json", fileId: P.fileId, path: P.path, base: P.seq, remote: { fileId: P.fileId, seq: P.seq }, log: LOG.pathTaken,
+    };
+    if (own) a.replaces = own;
+    return withPre(a, L.path, P.path);
+  }
   // Never re-push the taken path: rename away, then the next pass pushes at the copy path. The holder
   // is pulled into the freed path right away (its head may already be known, so no apply is queued).
   return { type: "KEEP_BOTH", row: "P1", fileId: own, path: L.path, allowTemplateAdopt: false, pull: { fileId: P.fileId, seq: P.seq, path: P.path }, log: LOG.pathTaken };

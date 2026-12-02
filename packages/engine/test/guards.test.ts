@@ -66,6 +66,24 @@ describe("I22 guards trip", () => {
     expect((await serverMap(w)).size).toBe(30);
   });
 
+  it("emptyVault: a scan that missed a folder being renamed is confirmed by a second scan and does not trip (D19)", async () => {
+    const { a, init, guards } = await syncedVault("guard-empty-race", 30);
+    for (const p of Object.keys(init)) a.fs.external.remove(p);
+    // The files come back right after the first scan's walk (a folder rename that straddled it).
+    let roots = 0;
+    const h = a.fs.before((op, p) => {
+      if (op === "list" && (p === "" || p === "/")) roots++;
+      if (op === "list" && roots === 2) { roots++; a.fs.seed(init); }
+    });
+    a.engine.requestScan();
+    await a.sync();
+    h.dispose();
+    expect(roots).toBeGreaterThanOrEqual(2);
+    expect(guards).toEqual([]);
+    expect(deletes(a)).toBe(0);
+    expect(a.engine.status().status).toBe("synced");
+  });
+
   it("emptyVault apply: the user really emptied the vault (deletes still go through the mass-delete guard)", async () => {
     const { a, init, guards } = await syncedVault("guard-empty-apply", 30);
     for (const p of Object.keys(init)) a.fs.external.remove(p);

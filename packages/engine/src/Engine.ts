@@ -1407,7 +1407,7 @@ export class ShuttleEngine implements Engine {
 
   // ---------- scan + empty-vault guard (design §3.13) ----------
 
-  private async scan(mode: 'fast' | 'full'): Promise<boolean> {
+  private async scanOnce(mode: 'fast' | 'full'): Promise<{ empty: { seen: number; indexedActive: number } | null; marks: Array<{ key: DirtyKey; reason: DirtyReason }> }> {
     let empty: { seen: number; indexedActive: number } | null = null;
     const marks: Array<{ key: DirtyKey; reason: DirtyReason }> = [];
     await scanLocal({
@@ -1418,7 +1418,16 @@ export class ShuttleEngine implements Engine {
       yieldEvery: this.budgets.scanBatch,
       emptyVaultCheck: (o) => { if (looksEmpty(o.seen, o.indexedActive)) empty = o; },
     }, mode);
-    const tripped = empty as { seen: number; indexedActive: number } | null;
+    return { empty, marks };
+  }
+
+  private async scan(mode: 'fast' | 'full'): Promise<boolean> {
+    let { empty, marks } = await this.scanOnce(mode);
+    // D19 (클로드 제안(미승인)): a scan that walked into a folder while it was being renamed misses
+    // the whole subtree (listed under its old name, gone when read). Trip only if a second scan
+    // right after agrees; a really empty or unmounted vault looks empty both times.
+    if (empty && !this.emptyOverride) ({ empty, marks } = await this.scanOnce(mode));
+    const tripped = empty;
     if (tripped && !this.emptyOverride) {
       // No deletes: drop this scan's `missing` marks, pause and ask.
       for (const m of marks) if (m.reason !== "missing") this.dirty.mark(m.key, m.reason);

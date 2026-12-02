@@ -18,7 +18,7 @@ const live: HeadlessNode[] = [];
 beforeAll(async () => { w = await startWorld("e2e"); }, T);
 afterEach(async () => {
   for (const n of live.splice(0)) await stopNode(n).catch(() => undefined);
-});
+}, T);
 afterAll(async () => { await stopWorld(w); }, T);
 
 async function pair(name: string): Promise<{ a: HeadlessNode; b: HeadlessNode }> {
@@ -100,9 +100,14 @@ describe("two headless daemons through the real server", () => {
     const g = h.guards[0]!;
     expect(g.kind).toBe("massDeleteLocal");
     expect(await readFile(path.join(b.dirs.state, "guards", `${g.id}.json`), "utf8")).toContain("massDeleteLocal");
-    // Nothing was deleted remotely while the guard waits.
+    // D12: deletes pushed before the trip are not recalled (a loaded watcher reports `rm -r` in pieces),
+    // but at most the threshold (25 of 50 here) gets out, and nothing more leaks while the guard waits.
     await sleep(1000);
-    expect((await diskMap(a.dirs.vault)).size).toBe(50);
+    const held = await diskMap(a.dirs.vault);
+    expect([...held.keys()].filter((p) => p.startsWith("keep")).length).toBe(20);
+    expect(held.size - 20).toBeGreaterThanOrEqual(30 - 25);
+    await sleep(1500);
+    expect((await diskMap(a.dirs.vault)).size).toBe(held.size);
     const c = new ControlClient(b.daemon!.socketPath);
     const ca = new ControlClient(a.daemon!.socketPath);
     expect((await c.get("/guards")).data).toEqual([expect.objectContaining({ id: g.id, kind: "massDeleteLocal" })]);

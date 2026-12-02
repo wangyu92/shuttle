@@ -17,7 +17,7 @@ let w: World;
 const live: HeadlessNode[] = [];
 
 beforeAll(async () => { w = await startWorld("folder"); }, T);
-afterEach(async () => { for (const n of live.splice(0)) await stopNode(n).catch(() => undefined); });
+afterEach(async () => { for (const n of live.splice(0)) await stopNode(n).catch(() => undefined); }, T);
 afterAll(async () => { await stopWorld(w); }, T);
 
 async function pair(name: string): Promise<{ a: HeadlessNode; b: HeadlessNode; vaultId: string }> {

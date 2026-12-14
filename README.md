@@ -3,7 +3,7 @@
 End-to-end encrypted sync for Obsidian vaults through your own server or S3-compatible storage.
 The goal is feature, performance and usability parity with Obsidian Sync, plus support for more than one kind of remote.
 
-Status: pre-release (P1). The plugin and server work end to end, but test on a copy of your vault, not on the only copy.
+Status: early release (0.1). The plugin and server work end to end, but keep a backup of your vault while you try it.
 S3-compatible storage works in the engine and the command-line client but is not in the plugin's setup screens yet.
 
 ## How it works
@@ -51,7 +51,7 @@ Scan the QR code with the new device, or paste the link or code into **Set up** 
 
 ## Installing the plugin
 
-Until it is in the community plugin list, install it with [BRAT](https://github.com/TfTHacker/obsidian42-brat): add the repository `wangyu92/shuttle`.
+Install Shuttle from the community plugin list in Obsidian once it is listed. Until then, install it with [BRAT](https://github.com/TfTHacker/obsidian42-brat): add the repository `wangyu92/shuttle`.
 
 ## Server administration
 
@@ -78,9 +78,13 @@ Back up the whole `shuttle-data` volume with the server stopped (`docker compose
 | `packages/sim`, `packages/testkit`, `packages/spike` | Simulator, test helpers and a platform probe |
 | `deploy/` | Docker Compose example for the server |
 
-## Network use
+## Network use and accounts
 
-The plugin contacts only the server addresses you enter. Shuttle has no telemetry.
+- Shuttle needs a sync server that you run yourself (section 1). There is no hosted service and no payment.
+- An account on that server is required: the first device creates it with the server's setup code, other devices join with an enrollment code.
+- The plugin contacts only the server addresses you enter, to upload and download your encrypted files and to receive change notifications over a WebSocket.
+- Shuttle has no telemetry and no ads. It reads and writes files only inside your vault, including its configuration folder.
+- Settings sync can copy other community plugins' files (code and settings) between your devices. It is off by default and is turned on per device; Shuttle never downloads or updates its own code.
 
 ## License
 

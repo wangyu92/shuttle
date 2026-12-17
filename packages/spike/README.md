@@ -40,7 +40,7 @@ BRAT 설치는 나중에 GitHub pre-release가 생기면 쓴다(비공개 저장
 
 ## 결과
 
-- 시험 볼트의 `_shuttle-spike/results-<기기>-<yyyymmdd-hhmm>.md`에 기기 정보(Platform, navigator.userAgent, Obsidian 버전), 결과 표, JSON이 함께 쓰인다. 플러그인을 켤 때마다 새 파일이 생기고, 같은 세션 안에서는 프로브를 다시 돌리면 그 행이 갱신된다.
+- 시험 볼트의 `_shuttle-spike/results-<기기>-<yyyymmdd-hhmm>.md`에 기기 정보(Platform, Obsidian API 버전), 결과 표, JSON이 함께 쓰인다. 플러그인을 켤 때마다 새 파일이 생기고, 같은 세션 안에서는 프로브를 다시 돌리면 그 행이 갱신된다.
 - 설정 탭의 "Copy results" 버튼이나 "Copy results" 명령으로 클립보드에 복사한다. 클립보드가 막히면 텍스트 창이 뜬다.
 - 시험 파일은 `_shuttle-spike/tmp/` 아래에만 만든다.
 

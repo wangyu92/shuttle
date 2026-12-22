@@ -6,7 +6,8 @@ import type { Disposable, Clock, LocalFs, Scheduler } from "./platform";
 import type { Keyring } from "./keyring";
 import type { RemoteHead, Scope, StateStore } from "./state";
 import type {
-  AdapterStateStore, ConfigCategory, FileId, RemoteAdapter, RemoteCapabilities, RemoteErrorCode, Seq, VersionRecord,
+  AdapterStateStore, ConfigCategory, DeviceId, FileId, RecordKind, RemoteAdapter, RemoteCapabilities, RemoteErrorCode, Retention, Seq,
+  VersionRecord,
 } from "./types";
 
 // ---------- settings (design §3.17) ----------
@@ -83,6 +84,73 @@ export interface DebugInfo {
   budgets: Record<string, number>;
 }
 
+// ---------- version history and restore (design §2.7.1 "Restore") ----------
+
+/** One retained version, decoded for display. `path`, `size` and `mtime` are null when unknown (tombstone, unreadable). */
+export interface HistoryEntry {
+  fileId: FileId; seq: Seq;
+  /** Server receive time (ms). */
+  ts: number;
+  /** `archive` = a version that lost a conflict and was kept as history. */
+  kind: RecordKind;
+  path: string | null; size: number | null; mtime: number | null;
+  deviceId: DeviceId; deviceName: string | null;
+  /** The current version of the file (a tombstone when it is deleted). */
+  isHead: boolean;
+  /** Has content and is not the current version. Its content can still turn out to be unavailable. */
+  restorable: boolean;
+  /** The record does not decode on this device; nothing but seq, ts, kind and device is known. */
+  unreadable: boolean;
+}
+/** Newest first. `next` goes into `before` of the next call; null = no more. */
+export interface HistoryPage { fileId: FileId | null; entries: HistoryEntry[]; next: Seq | null }
+
+export interface DeletedEntry {
+  fileId: FileId;
+  /** Seq of the tombstone (paging key). */
+  seq: Seq;
+  path: string;
+  deletedAt: number;
+  deviceId: DeviceId; deviceName: string | null;
+  /** The last live version: what restoreVersion() takes. null when the tombstone names none. */
+  lastSeq: Seq | null;
+}
+export interface DeletedPage {
+  entries: DeletedEntry[]; next: Seq | null;
+  /** `local`: offline, answered from this device's mirror. */
+  source: 'server' | 'local';
+  /** Tombstones on this page that did not decode (their paths are unknown). */
+  unreadable: number;
+}
+
+export interface RestoreResult {
+  status: 'restored' | 'unchanged';
+  fileId: FileId;
+  /** Where the file is now. */
+  path: string;
+  /** The new head, or the current one when `unchanged`. */
+  seq: Seq;
+  /** The original path was taken: `path` is a free name next to it. */
+  renamed: boolean;
+}
+
+export type RecoveryErrorCode =
+  | 'NOT_CONNECTED'        // offline or the request failed; nothing was changed
+  | 'NOT_READY'            // still catching up, or a resync is running: try again
+  | 'PAUSED' | 'GUARD_OPEN' | 'LOCKED' | 'TAMPERED'
+  | 'READ_ONLY'            // the device mode is not bidirectional, or the vault needs a newer plugin
+  | 'NO_CONTENT'           // the version is a delete
+  | 'CONFIG_FILE'          // settings files have no restore yet
+  | 'OUT_OF_SCOPE'         // excluded, too large or an illegal name on this device
+  | 'INTEGRITY_HOLD'       // the file waits for repair()
+  | 'UNSYNCED_CHANGES'     // local edits could not be sent first; nothing was changed
+  | 'VERSION_UNAVAILABLE'  // record or blob gone (retention)
+  | 'UNREADABLE'           // the version does not decrypt or its hash does not match
+  | 'CONFLICT'             // the file changed on another device meanwhile; nothing was changed
+  | 'TOO_LARGE' | 'QUOTA' | 'UNSUPPORTED'
+  | 'OUTCOME_UNKNOWN'      // the connection was lost after sending: the restore may still show up
+  | 'REMOTE';              // any other refusal of the server
+
 // ---------- the engine (design §3.17) ----------
 
 export interface Engine {
@@ -104,10 +172,18 @@ export interface Engine {
   /** §4.14: re-commit local content with base = current head. */
   repair(fileId: FileId): Promise<void>;
   debugInfo(): DebugInfo;
-  // v2 hooks backed by the v1 format:
+  // History, deleted files and restore, backed by the v1 format:
   versions?(fileId: FileId): Promise<VersionRecord[]>;
   deletedFiles?(): RemoteHead[];
-  restore?(fileId: FileId, version: Seq): Promise<void>;
+  /** By fileId or vault path. Rejects with a RecoveryError (code RecoveryErrorCode), like the next three. */
+  history?(ref: FileId | string, o?: { before?: Seq; limit?: number }): Promise<HistoryPage>;
+  /** Verified plaintext of one version. TOO_LARGE above `maxBytes` (nothing is downloaded then). */
+  readVersion?(fileId: FileId, seq: Seq, o?: { maxBytes?: number }): Promise<Uint8Array>;
+  listDeleted?(o?: { before?: Seq; limit?: number }): Promise<DeletedPage>;
+  /** `deletedSeq`: the tombstone the user saw; CONFLICT when that is not the current version any more. */
+  restoreVersion?(fileId: FileId, seq: Seq, o?: { deletedSeq?: Seq }): Promise<RestoreResult>;
+  /** Retention of the connected vault (vault-info); null until it was read once. */
+  retention?(): Retention | null;
 }
 
 /** Test hooks compiled out of release builds (design §3.1 testing/crashPoint.ts, ops-spec §3). */

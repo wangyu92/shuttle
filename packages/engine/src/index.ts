@@ -75,4 +75,6 @@ export * from "./config/ConfigSync";
 export * from "./safety/Guards";
 export * from "./sched/Budget";
 export * from "./log/ActivityLog";
+export * from "./recovery/lineDiff";
+export * from "./recovery/Recovery";
 export * from "./Engine";

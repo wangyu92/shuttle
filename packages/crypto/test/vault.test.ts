@@ -1,14 +1,14 @@
 // Lifecycle, rollback and replay (§4.15 required suites 5-6) and vault-info validation order.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { type CachedSecrets, type VaultInfo } from "../src/index.js";
-import { changePassphrase, checkRecordFreshness, createVault, fromCache, markRebuild, rotateKey, unlock } from "../src/vault-info.js";
-import type { SxKeyring } from "../src/keyring.js";
+import { changePassphrase, changePassphraseFromCache, checkRecordFreshness, createVault, fromCache, markRebuild, rotateKey, unlock } from "../src/vault-info.js";
+import { SxKeyring } from "../src/keyring.js";
 import { vectorSecrets } from "./helpers.js";
 import { guardOutput } from "./h3.js";
 
 const PASS = "correct horse battery staple";
 // design §7.2 H3: console output is scanned for the passphrases and VMKs.
-guardOutput([...vectorSecrets(), ...[PASS, "a brand new passphrase", "rotated passphrase here"].map((value, i) => ({ name: `passphrase ${i + 1}`, value }))]);
+guardOutput([...vectorSecrets(), ...[PASS, "a brand new passphrase", "rotated passphrase here", "set without the old one"].map((value, i) => ({ name: `passphrase ${i + 1}`, value }))]);
 const kdf = { iter: 310000 }; // the floor, to keep the suite fast
 const h = (kv: number) => ({ fileId: "00112233445566778899aabbccddeeff", kv, kind: "put" as const, base: 1, rc: "note" as const, blobs: [], pathKey: "u-4AmhZQy1GvDCVXociBXw" });
 
@@ -91,6 +91,84 @@ describe("vault lifecycle", () => {
     await expect(fromCache(other, info, null)).rejects.toMatchObject({ code: "Locked" });
     // weak new passphrase
     await expect(createVault("short")).rejects.toThrow(RangeError);
+  }, 60000);
+});
+
+describe("passphrase change from the cached keys", () => {
+  const NEXT = "set without the old one";
+
+  it("rewraps every kv, keeps the keys, and refuses the old passphrase", async () => {
+    const created = await createVault(PASS, { kdf });
+    const rot = await rotateKey(created.ring, created.info, PASS, "rotated passphrase here", { kdf });
+    const before = structuredClone(rot.cache);
+    const made = await changePassphraseFromCache(rot.cache, rot.info, { epoch: 1, infoRev: 2, activeKv: 2, maxSeq: 7 }, NEXT, kdf);
+    expect(rot.cache).toEqual(before);
+    expect(made.infoRev).toBe(rot.info.infoRev + 1);
+    expect(made.kdf.salt).not.toBe(rot.info.kdf.salt);
+    made.keys.forEach((k, i) => {
+      const old = rot.info.keys[i]!;
+      expect([k.kv, k.status, k.check, k.createdAt]).toEqual([old.kv, old.status, old.check, old.createdAt]);
+      expect(k.wrapped).not.toBe(old.wrapped);
+      expect(k.nonce).not.toBe(old.nonce);
+    });
+    // Nothing but the KDF, the wraps, infoRev and the MAC changes.
+    const rest = (i: VaultInfo) => ({ ...i, kdf: null, keys: null, infoRev: null, infoMac: null });
+    expect(rest(made)).toEqual(rest(rot.info));
+    const joined = await unlock(NEXT, made, null);
+    expect(joined.cache).toEqual(rot.cache);
+    await expect(unlock("rotated passphrase here", made, null)).rejects.toMatchObject({ code: "WrongPassphrase" });
+    expect((await fromCache(rot.cache, made, { epoch: 1, infoRev: 3, activeKv: 2, maxSeq: 7 })).ring.kvs).toEqual([1, 2]);
+  }, 60000);
+
+  it("defaults to at least the default iterations and keeps the passphrase rule and the KDF floor", async () => {
+    const { info, cache } = await createVault(PASS, { kdf });
+    const made = await changePassphraseFromCache(cache, info, null, NEXT);
+    expect(made.kdf).toMatchObject({ alg: "PBKDF2-SHA256", iter: 600000 });
+    await expect(changePassphraseFromCache(cache, info, null, "short")).rejects.toThrow(RangeError);
+    await expect(changePassphraseFromCache(cache, info, null, NEXT, { iter: 1000 })).rejects.toMatchObject({ code: "UnsupportedKdf" });
+  }, 60000);
+
+  it("refuses an incomplete cache, a tampered or rolled back info, and features it does not know", async () => {
+    const { info, cache, ring } = await createVault(PASS, { kdf });
+    const rot = await rotateKey(ring, info, PASS, PASS, { kdf });
+    const go = (c: CachedSecrets, i: VaultInfo, infoRev = 1) => changePassphraseFromCache(c, i, { epoch: 1, infoRev, activeKv: 1, maxSeq: 0 }, NEXT, kdf);
+    // an old kv is missing: fromCache alone would accept a decrypt-only gap, the rewrap must not
+    const three = await rotateKey(ring, rot.info, PASS, PASS, { kdf });
+    const gap: CachedSecrets = { vaultId: three.cache.vaultId, kvs: { 1: three.cache.kvs[1]!, 3: three.cache.kvs[3]! } };
+    expect((await fromCache(gap, three.info, null)).ring.activeKv).toBe(3);
+    await expect(go(gap, three.info)).rejects.toMatchObject({ code: "Locked" });
+    await expect(go(cache, rot.info)).rejects.toMatchObject({ code: "Locked" });
+    await expect(go({ ...cache, vaultId: "AAAAAAAAAAAAAAAAAAAAAA" }, info)).rejects.toMatchObject({ code: "Locked" });
+    await expect(go({ ...cache, kvs: { 1: three.cache.kvs[3]! } }, info)).rejects.toMatchObject({ code: "CorruptVaultInfo" });
+    await expect(go(cache, { ...info, epoch: 5 })).rejects.toMatchObject({ code: "TamperedVaultInfo" });
+    await expect(go(cache, info, 2)).rejects.toMatchObject({ code: "VaultInfoRollback" });
+    await expect(go(cache, await remac(ring, info, { requires: ["future-feature"] }))).rejects.toMatchObject({ code: "UpdateRequired" });
+    await expect(go(cache, await remac(ring, info, { unlockRequires: ["kdf-argon2id"] }))).rejects.toMatchObject({ code: "UpdateRequired" });
+  }, 60000);
+
+  it("zeroes every raw key buffer, also when it fails half way", async () => {
+    const { info, cache } = await createVault(PASS, { kdf });
+    const raws: Uint8Array[] = [];
+    const orig = SxKeyring.fromVmks;
+    const ring = vi.spyOn(SxKeyring, "fromVmks").mockImplementation((v, vmks, a, o) => { raws.push(...vmks.values()); return orig.call(SxKeyring, v, vmks, a, o); });
+    // The buffers being wrapped are the AES-GCM plaintexts.
+    const enc = crypto.subtle.encrypt.bind(crypto.subtle);
+    let fail = false;
+    const wrap = vi.spyOn(crypto.subtle, "encrypt").mockImplementation((alg, key, data) => {
+      raws.push(data as Uint8Array);
+      return fail ? Promise.reject(new Error("no")) : enc(alg, key, data);
+    });
+    try {
+      await changePassphraseFromCache(cache, info, null, NEXT, kdf);
+      expect(raws.length).toBe(3);                    // validation, wrap, new keyring
+      fail = true;
+      await expect(changePassphraseFromCache(cache, info, null, NEXT, kdf)).rejects.toThrow("no");
+      expect(raws.length).toBe(5);
+    } finally {
+      ring.mockRestore();
+      wrap.mockRestore();
+    }
+    for (const raw of raws) expect([raw.length, raw.every((b) => b === 0)]).toEqual([32, true]);
   }, 60000);
 });
 

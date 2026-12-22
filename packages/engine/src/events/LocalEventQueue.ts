@@ -81,6 +81,16 @@ export class LocalEventQueue {
     for (const k of [...this.deletes.keys()]) this.expireDelete(k);
   }
 
+  /** Deliver a debounced change of one file now. A held delete keeps its hold (it may be a rename). */
+  flushFile(path: string): void {
+    this.flushPath(path);
+  }
+
+  /** An event for `path` was not delivered yet (debounce or delete hold). */
+  isPending(path: string): boolean {
+    return this.debounced.has(path) || this.deletes.has(path);
+  }
+
   /** Wait for async pairing work started by create events. */
   async idle(): Promise<void> {
     while (this.work.size) await Promise.allSettled([...this.work]);

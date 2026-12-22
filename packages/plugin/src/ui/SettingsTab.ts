@@ -1,5 +1,6 @@
 // Settings tab, minimal (design §5.4): A1 remote vault, A3 sync status, A5 device name, A6 conflict
-// resolution, A9 activity log, A10 debug info, Add device, B selective sync, E9c lock, E10 reset.
+// resolution, A7 deleted files, A9 activity log, A10 debug info, Add device, B selective sync, E9 change
+// password, E9c lock, E10 reset.
 // The status row updates in place on status events (never a full re-render, §5.4.2).
 
 import { PluginSettingTab, Setting, type App, type Plugin } from "obsidian";
@@ -26,6 +27,8 @@ export interface SettingsHost {
   openLog(): void;
   copyDebug(): void;
   addDevice(): void;
+  openDeleted(): void;
+  changePassword(): void;
   lock(): void;
   unlock(): void;
   reset(): void;
@@ -111,6 +114,10 @@ export class ShuttleSettingTab extends PluginSettingTab {
     new Setting(el).setName(t("set.conflict.name")).setDesc(t("set.conflict.desc")).addDropdown((d) => d
       .addOption("merge", t("set.conflict.merge")).addOption("conflictFile", t("set.conflict.file"))
       .setValue(s.conflictMode ?? "merge").onChange((v) => { void h.updateSettings({ conflictMode: v === "conflictFile" ? "conflictFile" : "merge" }); }));
+    // A7
+    if (p && h.running() && !h.locked()) {
+      new Setting(el).setName(t("set.deleted.name")).setDesc(t("set.deleted.desc")).addButton((b) => b.setButtonText(t("btn.view")).onClick(() => h.openDeleted()));
+    }
     // A9, A10
     new Setting(el).setName(t("set.log.name")).setDesc(t("set.log.desc")).addButton((b) => b.setButtonText(t("btn.view")).onClick(() => h.openLog()));
     new Setting(el).setName(t("set.debug.name")).setDesc(t("set.debug.desc")).addButton((b) => b.setButtonText(t("btn.copyDebug")).onClick(() => h.copyDebug()));
@@ -147,6 +154,7 @@ export class ShuttleSettingTab extends PluginSettingTab {
     // E
     new Setting(el).setHeading().setName(t("set.h.advanced"));
     if (p && h.running() && !h.locked()) {
+      new Setting(el).setName(t("set.changePw.name")).setDesc(t("set.changePw.desc")).addButton((b) => b.setButtonText(t("btn.change")).onClick(() => h.changePassword()));
       new Setting(el).setName(t("set.lock.name")).setDesc(t("set.lock.desc")).addButton((b) => b.setButtonText(t("btn.lock")).onClick(() => h.lock()));
     }
     new Setting(el).setName(t("set.reset.name")).setDesc(t("set.reset.desc")).addButton((b) => b.setButtonText(t("btn.reset")).setWarning().onClick(() => h.reset()));

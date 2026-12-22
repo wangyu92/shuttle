@@ -128,6 +128,9 @@ describe("Planner rows", () => {
     expect(plan({ L: Ls.moved, R: R.liveSame! })).toMatchObject({ row: "S3", type: "PUSH_PUT", base: 10, path: "m/a.md" });
     expect(plan({ L: Ls.movedModified, R: R.liveSame! })).toMatchObject({ row: "S4", type: "PUSH_PUT", path: "m/a.md" });
     expect(plan({ L: null, R: R.liveSame! })).toMatchObject({ row: "S5", type: "PUSH_DELETE", base: 10, path: BP });
+    // A newer head with the base's content: only a re-create (no base) or a re-seal of B leaves the delete standing.
+    for (const base of [null, 10]) expect(plan({ L: null, R: { ...R.liveMetaOnly!, base } })).toMatchObject({ row: "S5", type: "PUSH_DELETE", base: 12 });
+    expect(plan({ L: null, R: { ...R.liveMetaOnly!, base: 11 } })).toMatchObject({ row: "C3", type: "PULL", seq: 12, path: BP });
     expect(plan({ L: Ls.same, R: R.liveChanged! })).toMatchObject({ row: "S6", type: "PULL", seq: 12 });
     expect(plan({ L: Ls.same, R: R.liveMetaOnly! })).toMatchObject({ row: "S6", type: "ADOPT", seq: 12 });
     expect(plan({ L: Ls.same, R: R.tomb! })).toMatchObject({ row: "S7", type: "LOCAL_DELETE", mode: "trash" });

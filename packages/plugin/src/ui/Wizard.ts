@@ -7,6 +7,7 @@
 import { Modal, Notice, Setting, type App } from "obsidian";
 import { MIN_OWNER_PASSWORD, USERNAME_RE, type AuthResponse, type VaultSummary } from "@shuttle/protocol";
 import { t } from "../i18n";
+import { humanSize } from "./format";
 import { defaultEndpointLabel, hostLabel, normalizeServerUrl } from "../util/url";
 import { normalizeEnrollCode, parseSetupInput, type EnrollLink } from "../util/enrollCode";
 import {
@@ -357,11 +358,4 @@ export class ServerWizard extends Modal {
   }
 }
 
-export function humanSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const u = ["KB", "MB", "GB", "TB"];
-  let v = bytes / 1024;
-  let i = 0;
-  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
-  return `${v.toFixed(v < 10 ? 1 : 0)} ${u[i]}`;
-}
+export { humanSize };

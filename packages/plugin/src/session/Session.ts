@@ -4,16 +4,17 @@
 
 import { adapterStateStoreOver } from "@shuttle/protocol";
 import type {
-  Clock, ConfigAppliedEvent, DebugInfo, DeviceSettings, Disposable, EngineStatus, GuardChoice, GuardEvent, HttpClient, Keyring, LocalFs, LogEntry,
-  StateStore, VaultInfo, WsFactory,
+  Clock, ConfigAppliedEvent, DebugInfo, DeletedPage, DeviceSettings, Disposable, EngineStatus, FileId, GuardChoice, GuardEvent, HistoryPage, HttpClient,
+  Keyring, LocalFs, LogEntry, RestoreResult, Retention, Seq, StateStore, VaultInfo, WsFactory,
 } from "@shuttle/protocol";
 import { ServerAdapter, helloSession } from "@shuttle/adapter-server";
-import { SxKeyring, fromB64u, fromCache, isCryptoError, type CachedSecrets, type VaultInfo as CryptoVaultInfo } from "@shuttle/crypto";
-import { ENGINE_VERSION, createEngine, type ShuttleEngine } from "@shuttle/engine";
+import { SxKeyring, fromB64u, fromCache, isCryptoError, unlock, type CachedSecrets, type Seen, type VaultInfo as CryptoVaultInfo } from "@shuttle/crypto";
+import { ENGINE_VERSION, RecoveryError, createEngine, type ShuttleEngine } from "@shuttle/engine";
 import { PLUGIN_ID, PLUGIN_VERSION, STARTUP_INFO_TIMEOUT_MS } from "../constants";
 import type { DeviceStore, Profile } from "../store/localStore";
 import { hostLabel } from "../util/url";
 import type { PluginScheduler } from "../platform/timers";
+import { ChangePasswordError, changeVaultPassword, type ChangePasswordInput } from "./changePassword";
 
 export interface SessionDeps {
   store: DeviceStore;
@@ -87,6 +88,21 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+/**
+ * The engine's unlock step. The engine offers the vault-info it read when it connected, and hears of a
+ * later one only through an open feed, which a locked device does not have: after a password change on
+ * another device it would still open with the old password and refuse the new one. So look once for a
+ * newer vault-info; offline, the engine's copy has to do.
+ */
+export async function unlockLatest(
+  pass: string, info: VaultInfo, seen: Seen | null, getInfo: () => Promise<VaultInfo | null>, timeoutMs: number,
+): Promise<{ ring: Keyring; pullOnly: boolean; cache: CachedSecrets; info: VaultInfo }> {
+  const live = await withTimeout(getInfo(), timeoutMs).catch(() => null);
+  const use = live && live.infoRev > info.infoRev ? live : info;
+  const u = await unlock(pass, use as unknown as CryptoVaultInfo, seen);
+  return { ring: u.ring as unknown as Keyring, pullOnly: u.pullOnly, cache: u.cache, info: use };
+}
+
 /** Ordered URL list for the adapter (UX-D1): `auto` = all in order, pinned = that one. */
 export function urlsOf(p: Profile): string[] {
   if (p.endpointMode === "auto") return p.endpoints.map((e) => e.url);
@@ -105,6 +121,7 @@ export class Session {
   private starting: Promise<void> | null = null;
   private generation = 0;
   private logTotal = 0;
+  private changingPassword = false;
 
   constructor(readonly d: SessionDeps) {}
 
@@ -179,7 +196,11 @@ export class Session {
       ...(d.os ? { os: d.os } : {}),
       local: d.store.localRecordStore(profile.id),
       seen: seenStore,
-      onKeysUnlocked: (cache) => { d.store.saveKeys(cache as CachedSecrets); },
+      unlock: async (pass, info, seen) => {
+        const u = await unlockLatest(pass, info, seen, async () => (await adapter.getVaultInfo())?.info ?? null, STARTUP_INFO_TIMEOUT_MS);
+        d.store.saveKeys(u.cache);
+        return { ring: u.ring, pullOnly: u.pullOnly, info: u.info };
+      },
       onKeysDropped: () => { d.store.dropKeys(profile.vaultId); },
       host: hostLabel(urlsOf(profile)[0]),
       ...(d.engineOverrides ?? {}),
@@ -234,6 +255,18 @@ export class Session {
   logWrapped(): boolean { return this.engine ? this.logTotal > this.engine.log.capacity : false; }
   debugInfo(): DebugInfo | null { return this.engine?.debugInfo() ?? null; }
 
+  // Version history, deleted files and restore: the engine's calls; RecoveryError NOT_CONNECTED without one.
+  async history(ref: FileId | string, o?: { before?: Seq; limit?: number }): Promise<HistoryPage> { return this.engineOrThrow().history(ref, o); }
+  async readVersion(fileId: FileId, seq: Seq, o?: { maxBytes?: number }): Promise<Uint8Array> { return this.engineOrThrow().readVersion(fileId, seq, o); }
+  async listDeleted(o?: { before?: Seq; limit?: number }): Promise<DeletedPage> { return this.engineOrThrow().listDeleted(o); }
+  async restoreVersion(fileId: FileId, seq: Seq, o?: { deletedSeq?: Seq }): Promise<RestoreResult> { return this.engineOrThrow().restoreVersion(fileId, seq, o); }
+  retention(): Retention | null { return this.engine?.retention() ?? null; }
+
+  private engineOrThrow(): ShuttleEngine {
+    if (!this.engine) throw new RecoveryError("NOT_CONNECTED", "not running");
+    return this.engine;
+  }
+
   async unlock(passphrase: string): Promise<void> {
     if (!this.engine) throw new Error("not running");
     await this.engine.unlock(passphrase);
@@ -245,6 +278,44 @@ export class Session {
     await this.engine?.lock();
     this.keySource = "none";
     if (this.engine) this.emit("status", this.engine.status());
+  }
+
+  /** "I forgot the current password" is possible: this device is unlocked and holds the vault keys. */
+  canResetPassword(): boolean {
+    return this.engine !== null && this.profile !== null && !this.engine.status().locked && this.d.store.keys(this.profile.vaultId) !== null;
+  }
+
+  /**
+   * Change the encryption password (design §4.11.1, §5.6.10). `current: null` = forgotten, see
+   * canResetPassword(). Throws ChangePasswordError. The cached keys and ring parameters stay as they
+   * are: the vault keys do not change.
+   *
+   * The engine takes over the new vault-info and `seen.infoRev` together, connected or not. Raising
+   * `seen` alone would make the engine take its own older copy for a rollback at the next unlock.
+   */
+  async changePassword(o: ChangePasswordInput): Promise<void> {
+    const { engine, adapter, profile } = this;
+    if (!engine || !adapter || !profile) throw new ChangePasswordError("NOT_RUNNING");
+    if (this.changingPassword) throw new ChangePasswordError("BUSY");
+    if (engine.status().locked) throw new ChangePasswordError("LOCKED");
+    const guards = new Set(this.openGuards().map((g) => g.kind));
+    if (guards.has("tampered")) throw new ChangePasswordError("TAMPERED");
+    if (guards.has("rollback")) throw new ChangePasswordError("ROLLBACK");
+    const seen = this.d.store.seenStore(profile.vaultId);
+    this.changingPassword = true;
+    try {
+      await changeVaultPassword({
+        vaultId: profile.vaultId,
+        keys: () => this.d.store.keys(profile.vaultId),
+        seen: () => seen.load(),
+        getInfo: () => adapter.getVaultInfo(),
+        updateInfo: (info, ifMatch) => adapter.updateVaultInfo(info, ifMatch),
+        alive: () => this.engine === engine,
+        onWritten: async (info) => { if (this.engine === engine) await engine.adoptVaultInfo(info); },
+      }, o);
+    } finally {
+      this.changingPassword = false;
+    }
   }
 
   async updateSettings(patch: Partial<DeviceSettings>): Promise<void> {

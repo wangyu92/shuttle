@@ -39,19 +39,28 @@ function cutToBytes(s: string, max: number): string {
  * foldKey on case-insensitive platforms). Throws only if 10 000 suffixes are all taken.
  */
 export function conflictCopyPath(path: string, deviceName: string, stamp: string, exists: (p: string) => boolean): string {
+  return taggedPath(path, `Conflicted copy ${sanitizeSegment(deviceName)} ${stamp}`, exists);
+}
+
+/** `<dir>/<stem> (restored YYYY-MM-DD).<ext>`: a restore whose own path is taken. Same collision rule. */
+export function restoredPath(path: string, epochMs: number, tzOffsetMin: number, exists: (p: string) => boolean): string {
+  const s = conflictStamp(epochMs, tzOffsetMin);
+  return taggedPath(path, `restored ${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`, exists);
+}
+
+function taggedPath(path: string, label: string, exists: (p: string) => boolean): string {
   const dir = dirname(path);
   const ext = extname(path);
   const st = stem(path);
-  const dev = sanitizeSegment(deviceName);
   for (let n = 1; n <= MAX_COLLISION_SUFFIX; n++) {
-    const tag = ` (Conflicted copy ${dev} ${stamp}${n === 1 ? "" : " " + n})`;
+    const tag = ` (${label}${n === 1 ? "" : " " + n})`;
     const tail = tag + (ext === "" ? "" : "." + ext);
     const room = MAX_SEGMENT_BYTES - utf8Length(tail);
     const name = cutToBytes(st, Math.max(0, room)) + tail;
     const p = join(dir, name);
     if (!exists(p)) return p;
   }
-  throw new Error(`conflictCopyPath: no free name for ${JSON.stringify(path)}`);
+  throw new Error(`no free name for ${JSON.stringify(path)}`);
 }
 
 /** True when `path` looks like a conflict copy (used to avoid copies of copies in the log). */

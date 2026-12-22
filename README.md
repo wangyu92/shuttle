@@ -70,6 +70,16 @@ The code works once; after that the server only accepts sign-ins and enrollment 
 On a device that is already set up: settings, **Add device**. It shows a QR code and an enrollment code valid for 15 minutes.
 Scan the QR code with the new device, or paste the link or code into **Set up** there, then enter the vault's encryption password.
 
+## Getting older text back
+
+From plugin version 0.2:
+
+- **Version history**: in a note's file menu or the Shuttle status menu. It lists the saved versions with time and device, compares one with the current text, and restores it. The text you replace stays in the history.
+- **Deleted files**: in the Shuttle status menu or the settings. Select files and restore them.
+- **Change encryption password**: in the settings under Advanced. If you forgot the password, any device that is still unlocked can set a new one. This does not lock out a lost device; revoke that device as well.
+
+The server keeps old versions and deleted files for a limited time; the dialogs show how long.
+
 ## Installing the plugin
 
 In Obsidian: Settings > Community plugins > Browse, search for **Shuttle**, then install and enable it.
@@ -100,6 +110,33 @@ docker compose start shuttle
 
 The server also keeps a daily copy of its database (7 days) under `/data/backups`. That copy does not include the encrypted file contents in `/data/vaults`, so it is not a full backup.
 Your encryption password is not in any backup, and the server cannot recover it.
+
+### Restore
+
+This puts a full backup back, on the same machine or on a new one that already has `docker-compose.yml` and `.env`.
+
+1. Only if the old server still has data: stop it, copy that data somewhere safe as in "Back up", then empty the volume. Do not copy a backup over existing data.
+
+```sh
+docker compose stop shuttle
+docker compose run --rm --no-deps --user root --entrypoint sh shuttle -c 'rm -rf /data/*'
+```
+
+2. Copy the backup in, give the files to the server's user, and start:
+
+```sh
+docker compose create shuttle
+docker compose cp ./shuttle-backup-20260101/. shuttle:/data
+docker compose run --rm --no-deps --user root --entrypoint chown shuttle -R node:node /data
+docker compose up -d shuttle
+```
+
+Do not skip the `chown` line: without it the server cannot write its data. Version 0.2.0 then starts but saves nothing; newer versions refuse to start and say why.
+
+3. Each device notices that the server went back in time and pauses. Choose **Server was restored: accept** on the device with the newest notes first, wait until it is synced, then on the others.
+
+Notes changed since the backup are uploaded again from your devices. Notes you deleted since the backup can come back.
+If you had removed a device since the backup, check `shuttle-admin devices list` and revoke it again.
 
 ### Update
 

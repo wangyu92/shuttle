@@ -8,13 +8,14 @@ import type { CommitRequest, VaultInfoEnvelope, VersionRecord } from "@shuttle/p
 import { FailureLimiter, TokenBuckets, enrollCodeHash, newDeviceToken, newEnrollCode, normalizeEnrollCode, tokenHash } from "./auth";
 import { BlobStore } from "./blobs";
 import type { ResolvedConfig } from "./config";
+import { asDataDirError, probeDb, probeDir } from "./dataDir";
 import { Stmts, openDb, txImmediate } from "./db";
 import { HwmWriter, readHwm, reconcileHwm } from "./hwm";
 import { Store, type CommitOutcome, type VaultRow } from "./store";
 import { HttpError, MINUTE_MS, randomId16, sha256Hex } from "./util";
 import { Hub } from "./ws";
 
-export const SERVER_VERSION = "0.2.0";
+export const SERVER_VERSION = "0.2.1";
 /** Commits per group-commit transaction. */
 const MAX_GROUP = 256;
 
@@ -54,15 +55,26 @@ export class Server {
 
   constructor(readonly cfg: ResolvedConfig) {
     const d = cfg.dataDir;
-    mkdirSync(d, { recursive: true });
-    for (const sub of ["vaults", "backups"]) mkdirSync(path.join(d, sub), { recursive: true });
-    // design §2.6.2 (S25): everything in tmp/ and graveyard/ is leftover from a previous run.
-    for (const sub of ["tmp", "graveyard"]) {
-      const dir = path.join(d, sub);
-      rmSync(dir, { recursive: true, force: true });
-      mkdirSync(dir, { recursive: true });
+    // Prove that the data can be written before anything else touches it (throws DataDirError).
+    asDataDirError(d, () => {
+      mkdirSync(d, { recursive: true });
+      probeDir(d);
+      for (const sub of ["vaults", "backups"]) mkdirSync(path.join(d, sub), { recursive: true });
+      // design §2.6.2 (S25): everything in tmp/ and graveyard/ is leftover from a previous run.
+      for (const sub of ["tmp", "graveyard"]) {
+        const dir = path.join(d, sub);
+        rmSync(dir, { recursive: true, force: true });
+        mkdirSync(dir, { recursive: true });
+      }
+    });
+    const db = asDataDirError(d, () => openDb(path.join(d, "shuttle.db")));
+    try {
+      asDataDirError(d, () => probeDb(db));
+    } catch (e) {
+      db.close();
+      throw e;
     }
-    this.db = openDb(path.join(d, "shuttle.db"));
+    this.db = db;
     this.s = new Stmts(this.db);
     this.store = new Store(this.s, cfg.now, cfg.limits);
     this.blobs = new BlobStore(d, this.s, cfg.now, (vid, delta) => this.store.stored.add(vid, delta));

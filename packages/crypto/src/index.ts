@@ -7,13 +7,14 @@ export { fromHex, toHex } from "./bytes.js";
 export { canon, canonLoose } from "./canon.js";
 export { blobsDigest, type RecordHeader, type RecordKind, type RetentionClass } from "./aad.js";
 export { padme, padmeTarget, metaPadLen } from "./pad.js";
-export { type Kdf, PBKDF2_DEFAULT_ITER, PBKDF2_MIN_ITER, validateKdf } from "./kdf.js";
+export { assertNewPassphrase, type Kdf, PBKDF2_DEFAULT_ITER, PBKDF2_MIN_ITER, validateKdf } from "./kdf.js";
 export { newFileId, sha256hex } from "./ids.js";
 export { BLOB_OVERHEAD, MAX_BLOB_SIZE } from "./envelope.js";
 export { HKDF_LABELS, type Keyring, type KeyringOptions, SxKeyring } from "./keyring.js";
 export type { CachedSecrets, Retention, Seen, UnsignedVaultInfo, VaultInfo, VaultKey, VaultParams } from "./types.js";
 export {
   changePassphrase,
+  changePassphraseFromCache,
   checkNotRolledBack,
   checkRecordFreshness,
   createVault,

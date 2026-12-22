@@ -1,6 +1,8 @@
 // Typed engine errors (design §3.1 errors.ts). Remote failures are RemoteError values from
 // @shuttle/protocol (errors.ts, REMOTE_ERRORS retry table); these classes cover engine-side states.
 
+import type { RecoveryErrorCode } from "@shuttle/protocol";
+
 export type EngineErrorCode =
   | 'AUTH' | 'QUOTA' | 'CURSOR_EXPIRED' | 'CONFLICT' | 'PATH_TAKEN' | 'NET' | 'OOM' | 'LOCKED'
   | 'INTEGRITY' | 'NEWER_SCHEMA' | 'INVALID_PATH';
@@ -31,6 +33,20 @@ export class IntegrityError extends EngineError {
     this.name = "IntegrityError";
     this.stage = stage;
   }
+}
+
+/** Failure of history(), readVersion(), listDeleted() or restoreVersion(); `code` drives the UI text. */
+export class RecoveryError extends Error {
+  readonly code: RecoveryErrorCode;
+  constructor(code: RecoveryErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "RecoveryError";
+    this.code = code;
+  }
+}
+
+export function isRecoveryError(e: unknown, code?: RecoveryErrorCode): e is RecoveryError {
+  return e instanceof RecoveryError && (code === undefined || e.code === code);
 }
 
 export function isEngineError(e: unknown, code?: EngineErrorCode): e is EngineError {

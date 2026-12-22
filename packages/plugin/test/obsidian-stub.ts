@@ -1,22 +1,44 @@
 // Minimal runtime stand-in for the `obsidian` module in unit tests (see ../vitest.config.mts). The
 // real package ships type declarations only. Elements are tiny fakes: tests run without a DOM.
 
+interface ElOpts { text?: string; cls?: string; type?: string; attr?: Record<string, string> }
+
 export class FakeEl {
+  constructor(readonly tag = "div") {}
   attrs = new Map<string, string>();
   classes = new Set<string>();
   text = "";
   children: FakeEl[] = [];
   icon: string | null = null;
   listeners = new Map<string, Array<(ev: unknown) => void>>();
+  parent: FakeEl | null = null;
+  scrollTop = 0;
+  checked = false;
+  disabled = false;
   addClass(c: string): void { this.classes.add(c); }
   removeClass(c: string): void { this.classes.delete(c); }
   setAttr(k: string, v: string): void { this.attrs.set(k, v); }
   getAttr(k: string): string | null { return this.attrs.get(k) ?? null; }
   empty(): void { this.children = []; this.text = ""; this.icon = null; }
   setText(s: string): void { this.text = s; }
-  createEl(_tag: string, o: { text?: string; cls?: string } = {}): FakeEl { const e = new FakeEl(); if (o.text) e.text = o.text; if (o.cls) e.classes.add(o.cls); this.children.push(e); return e; }
-  createDiv(o: { text?: string; cls?: string } = {}): FakeEl { return this.createEl("div", o); }
-  createSpan(o: { text?: string; cls?: string } = {}): FakeEl { return this.createEl("span", o); }
+  createEl(tag: string, o: ElOpts = {}): FakeEl {
+    const e = new FakeEl(tag);
+    if (o.text) e.text = o.text;
+    for (const c of (o.cls ?? "").split(" ")) if (c) e.classes.add(c);
+    for (const [k, v] of Object.entries(o.attr ?? {})) e.attrs.set(k, v);
+    e.parent = this;
+    this.children.push(e);
+    return e;
+  }
+  createDiv(o: ElOpts = {}): FakeEl { return this.createEl("div", o); }
+  createSpan(o: ElOpts = {}): FakeEl { return this.createEl("span", o); }
+  remove(): void { if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); }
+  /** This element and everything below it. */
+  all(): FakeEl[] { return [this, ...this.children.flatMap((c) => c.all())]; }
+  /** Every text on or below this element, in order. */
+  texts(): string[] { return this.all().map((e) => e.text).filter((s) => s !== ""); }
+  byClass(c: string): FakeEl[] { return this.all().filter((e) => e.classes.has(c)); }
+  fire(type: string, ev: unknown = {}): void { for (const cb of this.listeners.get(type) ?? []) cb(ev); }
   addEventListener(type: string, cb: (ev: unknown) => void): void { const l = this.listeners.get(type) ?? []; l.push(cb); this.listeners.set(type, l); }
 }
 
@@ -68,8 +90,10 @@ export class Modal {
   contentEl = new FakeEl();
   titleEl = new FakeEl();
   modalEl = new FakeEl();
+  /** Modals in the order they were opened. */
+  static opened: Modal[] = [];
   constructor(readonly app: unknown) {}
-  open(): void { (this as unknown as { onOpen?: () => void }).onOpen?.(); }
+  open(): void { Modal.opened.push(this); (this as unknown as { onOpen?: () => void }).onOpen?.(); }
   close(): void { (this as unknown as { onClose?: () => void }).onClose?.(); }
 }
 
@@ -78,37 +102,65 @@ export class PluginSettingTab {
   constructor(readonly app: unknown, readonly plugin: unknown) {}
 }
 
-class Component {
-  inputEl: Record<string, unknown> & { addEventListener(): void; focus(): void } = { addEventListener() {}, focus() {} };
+/** A button, text field, search field, toggle or dropdown. `press` and `enter` act like the user. */
+export class Component {
+  inputEl: Record<string, unknown> & { addEventListener(): void; focus(): void; value: string } = { addEventListener() {}, focus() {}, value: "" };
+  text = "";
+  disabled = false;
   private v: unknown = "";
-  setButtonText(): this { return this; }
+  private click: (() => unknown) | null = null;
+  private change: ((v: unknown) => unknown) | null = null;
+  constructor(readonly kind: string, readonly name: string) {}
+  press(): unknown { return this.disabled ? undefined : this.click?.(); }
+  enter(v: unknown): unknown { if (this.disabled) return undefined; this.setValue(v); return this.change?.(v); }
+  setButtonText(s = ""): this { this.text = s; return this; }
   setCta(): this { return this; }
   setWarning(): this { return this; }
-  setDisabled(): this { return this; }
+  setDisabled(d = true): this { this.disabled = d; return this; }
   setPlaceholder(): this { return this; }
-  setValue(v: unknown): this { this.v = v; return this; }
+  setValue(v: unknown): this { this.v = v; if (typeof v === "string") this.inputEl.value = v; return this; }
   getValue(): unknown { return this.v; }
-  onClick(): this { return this; }
-  onChange(): this { return this; }
+  onClick(cb: () => unknown): this { this.click = cb; return this; }
+  onChange(cb: (v: unknown) => unknown): this { this.change = cb; return this; }
   addOption(): this { return this; }
 }
 
+/** The row is an element of its container, so emptying the container removes its controls too. */
 export class Setting {
-  settingEl = new FakeEl();
-  constructor(readonly containerEl: unknown) {}
-  setName(): this { return this; }
-  setDesc(): this { return this; }
+  settingEl: FakeEl;
+  components: Component[] = [];
+  private name = "";
+  constructor(readonly containerEl: FakeEl) {
+    this.settingEl = containerEl.createDiv({ cls: "setting-item" });
+    rows.set(this.settingEl, this);
+  }
+  setName(s = ""): this { this.name = s; this.settingEl.createDiv({ text: s }); return this; }
+  setDesc(s = ""): this { this.settingEl.createDiv({ text: s }); return this; }
+  setClass(c: string): this { this.settingEl.addClass(c); return this; }
   setHeading(): this { return this; }
-  addButton(cb: (c: Component) => unknown): this { cb(new Component()); return this; }
-  addText(cb: (c: Component) => unknown): this { cb(new Component()); return this; }
-  addToggle(cb: (c: Component) => unknown): this { cb(new Component()); return this; }
-  addDropdown(cb: (c: Component) => unknown): this { cb(new Component()); return this; }
+  private add(kind: string, cb: (c: Component) => unknown): this { const c = new Component(kind, this.name); this.components.push(c); cb(c); return this; }
+  addButton(cb: (c: Component) => unknown): this { return this.add("button", cb); }
+  addText(cb: (c: Component) => unknown): this { return this.add("text", cb); }
+  addSearch(cb: (c: Component) => unknown): this { return this.add("search", cb); }
+  addToggle(cb: (c: Component) => unknown): this { return this.add("toggle", cb); }
+  addDropdown(cb: (c: Component) => unknown): this { return this.add("dropdown", cb); }
 }
+const rows = new WeakMap<FakeEl, Setting>();
+/** The controls now on the page below `el`. */
+export function controls(el: FakeEl): Component[] { return el.all().flatMap((e) => rows.get(e)?.components ?? []); }
 
 export class Menu {
+  static last: Menu | null = null;
   items: string[] = [];
-  addItem(cb: (i: { setTitle(s: string): unknown; setIcon(): unknown; setDisabled(): unknown; onClick(): unknown }) => unknown): this {
-    const item = { setTitle: (s: string) => { this.items.push(s); return item; }, setIcon: () => item, setDisabled: () => item, onClick: () => item };
+  entries: Array<{ title: string; disabled: boolean; click: () => unknown }> = [];
+  constructor() { Menu.last = this; }
+  addItem(cb: (i: { setTitle(s: string): unknown; setIcon(): unknown; setDisabled(d: boolean): unknown; onClick(f: () => unknown): unknown }) => unknown): this {
+    const e = { title: "", disabled: false, click: (): unknown => undefined };
+    this.entries.push(e);
+    const item = {
+      setTitle: (s: string) => { e.title = s; this.items.push(s); return item; }, setIcon: () => item,
+      setDisabled: (d: boolean) => { e.disabled = d; return item; }, onClick: (f: () => unknown) => { e.click = f; return item; },
+    };
     cb(item);
     return this;
   }

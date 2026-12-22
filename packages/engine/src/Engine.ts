@@ -8,8 +8,9 @@
 // set through reconcile() → OpRunner.run() → RemoteApplier.drain() → configApplied → counters/status.
 
 import type {
-  ChangeSink, ConfigCategory, ConnectInfo, DebugInfo, DeviceSettings, Disposable, EngineDeps, EngineEventMap, EngineEventName,
-  EngineStatus, FileId, GuardChoice, GuardEvent, GuardKind, Keyring, LocalEvent, LogEntry, RemoteError, RemoteHead, Scope, Seq,
+  ChangeSink, ConfigCategory, ConnectInfo, DebugInfo, DeletedPage, DeviceSettings, Disposable, EngineDeps, EngineEventMap, EngineEventName,
+  EngineStatus, FileId, GuardChoice, GuardEvent, GuardKind, HistoryPage, Keyring, LocalEvent, LogEntry, RecoveryErrorCode, RemoteError,
+  RemoteHead, RestoreResult, Retention, Scope, Seq,
   SnapshotRequiredInfo, Subscription, SyncMode, TimerHandle, VaultInfo, VersionRecord, Engine,
 } from "@shuttle/protocol";
 import { STATE_SCHEMA_VERSION, isRemoteError } from "@shuttle/protocol";
@@ -56,7 +57,8 @@ import { ConfigSync } from "./config/ConfigSync";
 import { Budget, budgetsFor, type PlatformBudgets } from "./sched/Budget";
 import { EPOCH_INFO_MIN, GuardBoard, MASS_CONFLICT_MAX, PAUSING_GUARDS, looksEmpty, massDeleteThreshold } from "./safety/Guards";
 import { ActivityLog, LOG_KEYS, type LogInput } from "./log/ActivityLog";
-import { LockedError, isEngineError } from "./errors";
+import { Recovery } from "./recovery/Recovery";
+import { LockedError, RecoveryError, isEngineError } from "./errors";
 import type { DirtyKey, DirtyReason } from "./types";
 
 export const ENGINE_VERSION = "0.1.0";
@@ -93,7 +95,11 @@ export interface SeenStore {
   save(s: Seen): void;
 }
 
-export interface UnlockResult { ring: Keyring; pullOnly?: boolean }
+export interface UnlockResult {
+  ring: Keyring; pullOnly?: boolean;
+  /** The vault-info the passphrase opened. Default: the one that was passed in. */
+  info?: VaultInfo;
+}
 
 /** design §2.11 step 1 precheck counts. */
 export interface RebuildPrecheck { files: number; excluded: number; oversize: number; illegal: number; remoteOnly: number }
@@ -242,6 +248,8 @@ export class ShuttleEngine implements Engine {
   swaps!: SwapRecovery;
   blobs!: BlobPipeline;
   events!: LocalEventQueue;
+  /** Version history, deleted files, restore. */
+  recovery!: Recovery;
   readonly echo: EchoSuppressor;
   readonly locks = new KeyedMutex();
   readonly configSync: ConfigSync;
@@ -341,6 +349,10 @@ export class ShuttleEngine implements Engine {
   private rerun = false;
   private kickTimer: TimerHandle | null = null;
   private retryTimer: TimerHandle | null = null;
+  /** Monotonic due time of `retryTimer`. */
+  private retryDue = 0;
+  /** Loop runs in a row that ended with a throw. */
+  private loopFailures = 0;
   private periodicTimer: TimerHandle | null = null;
   private configTimer: TimerHandle | null = null;
   private hiddenCloseTimer: TimerHandle | null = null;
@@ -497,7 +509,7 @@ export class ShuttleEngine implements Engine {
     this.kickTimer = this.retryTimer = this.periodicTimer = this.configTimer = this.hiddenCloseTimer = this.reconnectTimer = this.catchUpTimer = null;
     await this.whenIdle();
     this.swaps?.uninstall();
-    await this.closeRemote();
+    await this.leaveRemote();
     this.started = false;
     this.publishStatus();
   }
@@ -507,7 +519,7 @@ export class ShuttleEngine implements Engine {
     this.userPaused = true;
     void writeMeta(this.deps.state, "paused", true).catch(() => undefined);
     this.log.add({ cat: "general", key: LOG_KEYS.paused });
-    void this.closeRemote();
+    void this.leaveRemote();
     this.publishStatus();
   }
 
@@ -555,8 +567,16 @@ export class ShuttleEngine implements Engine {
     this.heldWhileLocked.clear();
     // The feed was closed while Locked: re-validate the vault-info with the keys, then resubscribe
     // from the persisted cursor (no snapshot: nothing between the cursor and now was lost).
-    if (this.connected && this.connectInfo) {
-      await this.acceptVaultInfo(info, this.connectInfo);
+    // What the hook opened counts from now on, also for `seen`: with the older copy the retired
+    // passphrase would open the vault again at the next unlock without a connection.
+    const used = r.info ?? info;
+    if (this.connected && this.connectInfo && used.epoch > this.connectInfo.epoch) {
+      // Rebuilt elsewhere since this connection's welcome: reconnect, as refetchVaultInfo() does.
+      this.log.add({ cat: "general", key: LOG_KEYS.epoch, params: { count: 0 } });
+      await this.closeRemote();
+      await this.ensureConnected();
+    } else if (this.connected && this.connectInfo) {
+      await this.acceptVaultInfo(used, this.connectInfo);
       if (!this.blocked() && this.ring !== null && !this.rebuildPending && this.pendingResync === null) {
         // design §2.9.1: since is null before the first bootstrap (the server answers no-cursor, never
         // epoch: a fresh device has seen no rebuild and must not trip the epoch guard).
@@ -565,6 +585,7 @@ export class ShuttleEngine implements Engine {
         this.subscribe(cursor);
       }
     } else {
+      if (r.info) await this.adoptVaultInfo(r.info);
       await this.ensureConnected();
     }
     this.kick("unlock");
@@ -596,11 +617,21 @@ export class ShuttleEngine implements Engine {
     const delay = reason === "remote" ? REMOTE_KICK_COALESCE_MS : 0;
     this.kickTimer = this.deps.scheduler.setTimer(delay, () => {
       this.kickTimer = null;
-      const p = this.loop().catch((e: unknown) => {
+      const p = this.loop().then(() => { this.loopFailures = 0; }, (e: unknown) => {
+        this.loopFailures++;
         this.log.add({ cat: "error", key: LOG_KEYS.error, params: { error: errName(e) } });
       });
       this.loopRun = p;
-      void p.finally(() => { if (this.loopRun === p) this.loopRun = null; });
+      void p.finally(() => {
+        if (this.loopRun !== p) return;
+        this.loopRun = null;
+        // A kick after the loop's last check (it still awaits the backoff wake) would be lost otherwise.
+        if (!this.rerun) return;
+        if (this.loopFailures === 0) return this.kick("rerun");
+        // The run threw (local store): at once would fail the same way, without end.
+        this.rerun = false;
+        this.scheduleRetry(backoffDelay(this.loopFailures, this.opts.random));
+      });
     });
   }
 
@@ -614,7 +645,7 @@ export class ShuttleEngine implements Engine {
       if (this.hiddenCloseTimer !== null) this.deps.scheduler.clearTimer(this.hiddenCloseTimer);
       this.hiddenCloseTimer = this.deps.scheduler.setTimer(HIDDEN_CLOSE_MS, () => {
         this.hiddenCloseTimer = null;
-        if (this.hidden) void this.closeRemote();
+        if (this.hidden) void this.leaveRemote();
       });
       const flush = (async () => {
         await this.events?.idle();
@@ -622,7 +653,7 @@ export class ShuttleEngine implements Engine {
       })().catch((e: unknown) => {
         this.log.add({ cat: "error", key: LOG_KEYS.error, params: { error: errName(e) } });
       }).finally(() => {
-        if (this.hidden) void this.closeRemote();
+        if (this.hidden) void this.leaveRemote();
         if (this.hiddenFlush === flush) this.hiddenFlush = null;
       });
       this.hiddenFlush = flush;
@@ -963,6 +994,56 @@ export class ShuttleEngine implements Engine {
     return this.index ? [...this.index.remote.all()].filter((h) => h.deleted) : [];
   }
 
+  /** Retained versions of a file (fileId or vault path), newest first, ready for display. */
+  async history(ref: FileId | string, o: { before?: Seq; limit?: number } = {}): Promise<HistoryPage> {
+    return this.recoveryOrThrow().history(ref, o);
+  }
+
+  /** The fileId behind a vault path (tracked here, live or deleted on the remote), or null. */
+  fileIdOf(ref: FileId | string): FileId | null {
+    return this.recovery?.fileIdOf(ref) ?? null;
+  }
+
+  async readVersion(fileId: FileId, seq: Seq, o: { maxBytes?: number } = {}): Promise<Uint8Array> {
+    return this.recoveryOrThrow().readVersion(fileId, seq, o);
+  }
+
+  /** Deleted files this device would sync, newest first; from the local mirror while offline. */
+  async listDeleted(o: { before?: Seq; limit?: number } = {}): Promise<DeletedPage> {
+    return this.recoveryOrThrow().listDeleted(o);
+  }
+
+  /**
+   * Make an old version the current one (design §2.7.1 "Restore"; recovery/Recovery.ts). Resolves once
+   * the server has it; the file itself follows through the normal feed. `deletedSeq`: the tombstone
+   * the user saw; without it a list that is out of date would put old text over a file that is back.
+   */
+  async restoreVersion(fileId: FileId, seq: Seq, o: { deletedSeq?: Seq } = {}): Promise<RestoreResult> {
+    const r = await this.recoveryOrThrow().restoreVersion(fileId, seq, o);
+    this.kick("restore");
+    return r;
+  }
+
+  retention(): Retention | null {
+    const r = this.vaultInfo?.retention ?? this.connectInfo?.retention;
+    return r ? { ...r } : null;
+  }
+
+  private recoveryOrThrow(): Recovery {
+    if (!this.recovery) throw new RecoveryError("NOT_CONNECTED", "engine not started");
+    return this.recovery;
+  }
+
+  /** Why a restore may not commit now (it runs outside the loop, so it checks what the loop checks). */
+  private restoreBlock(): RecoveryErrorCode | null {
+    if (this.tampered) return "TAMPERED";
+    if (!this.started || this.stopped || this.authError) return "NOT_CONNECTED";
+    if (this.userPaused) return "PAUSED";
+    if (this.guardPause) return "GUARD_OPEN";
+    if (this.ring === null) return "LOCKED";
+    return this.readOnly || this.settings.mode !== "bidirectional" ? "READ_ONLY" : null;
+  }
+
   // =====================================================================================
   // headless / test surface
   // =====================================================================================
@@ -1219,6 +1300,23 @@ export class ShuttleEngine implements Engine {
       },
       ...(this.opts.timings ? { timings: this.opts.timings } : {}),
     });
+    this.recovery = new Recovery({
+      remote: this.remote, keyring, blobs: this.blobs, state: d.state, index: this.index, events: this.events, renames: this.renames,
+      dirty: this.dirty, fs, scheduler: d.scheduler, now, monotonic: () => d.clock.monotonic(), ...(hooks ? { hooks } : {}),
+      online: () => this.connected,
+      writeBlock: () => this.restoreBlock(),
+      ready: () => this.connected && this.sub !== null && !this.catchingUp && !this.rebuildPending && this.pendingResync === null &&
+        this.planCtx.mode === "incremental" && !this.vaultInfoPending,
+      scopeOf: (p, size) => this.filter.scope(p, size),
+      isConfig: (p) => kind(p) === "config",
+      rcOf, categoryOf: (p) => this.filter.categoryOf(p),
+      tzOffset: this.opts.tzOffset ?? hostTzOffset,
+      markDirty: this.markDirty, runOnce: () => this.runOnce(), manual: this.opts.manual === true,
+      onCommitted: (seq) => this.noteAckedSeq(seq),
+      onRemoteError: (e) => this.onRemoteError(e),
+      onKeyVersion: () => { void this.refetchVaultInfo(); },
+      log: this.toLog,
+    });
   }
 
   private loadedIndex: FileIndex | null = null;
@@ -1239,6 +1337,7 @@ export class ShuttleEngine implements Engine {
       const again = this.rerun || r.work > 0;
       if (!again) break;
       if (n + 1 >= MAX_BACK_TO_BACK) {
+        this.rerun = false;             // the retry covers it: keep the pause
         this.scheduleRetry(1000);
         break;
       }
@@ -1703,6 +1802,10 @@ export class ShuttleEngine implements Engine {
   // =====================================================================================
 
   private vaultInfoPending = false;
+  /** The refetch behind `vaultInfoPending`. */
+  private infoRefetch: Promise<void> | null = null;
+  /** Close the connection again as soon as the connect under way has finished. */
+  private dropConnect = false;
   /** Subscribed but the catch-up has not reached live yet: reconcile waits so a fresh device sees the
    *  remote heads before it plans creates (avoids needless PATH_TAKEN conflict copies, §3.10.6). */
   private catchingUp = false;
@@ -1713,8 +1816,24 @@ export class ShuttleEngine implements Engine {
     if (this.connected || this.stopped || !this.started) return Promise.resolve();
     if (this.userPaused || this.tampered || this.authError) return Promise.resolve();
     if (this.connecting) return this.connecting;
-    this.connecting = this.connect().finally(() => { this.connecting = null; });
+    this.dropConnect = false;
+    this.connecting = this.connect().finally(async () => {
+      const drop = this.dropConnect;
+      this.dropConnect = false;
+      if (drop) await this.closeRemote();
+      this.connecting = null;
+      if (drop && !this.hidden) void this.ensureConnected();   // resumed meanwhile; refused while paused
+    });
     return this.connecting;
+  }
+
+  /**
+   * Close the remote for a pause, a hidden app or a stop. A connect under way would finish afterwards
+   * and look connected without a feed (subscribe() is refused while paused), so it is dropped when done.
+   */
+  private async leaveRemote(): Promise<void> {
+    if (this.connecting) this.dropConnect = true;
+    await this.closeRemote();
   }
 
   private async connect(): Promise<void> {
@@ -1801,6 +1920,11 @@ export class ShuttleEngine implements Engine {
       else this.raiseRollback(seen.activeKv, info.activeKv);
       return;
     }
+    this.takeVaultInfo(info, seen);
+  }
+
+  /** The engine's copy and `seen` move together: `seen` ahead of the copy would look like a rollback. */
+  private takeVaultInfo(info: VaultInfo, seen: Seen | null): void {
     this.vaultInfo = info;
     this.params = contentParamsOf(info);
     this.setReadOnly(info.requires.length > 0);
@@ -1809,6 +1933,25 @@ export class ShuttleEngine implements Engine {
       activeKv: Math.max(seen?.activeKv ?? 0, info.activeKv), maxSeq: seen?.maxSeq ?? 0,
       ...(seen?.maxEntryKey !== undefined ? { maxEntryKey: seen.maxEntryKey } : {}),
     });
+  }
+
+  /**
+   * Take over a vault-info that is known to be in force on the server (this device wrote it, or just
+   * unlocked with it), in any connection state, so that an older one is recognised as a rollback from
+   * now on. Does nothing when it is not newer than what this device has seen, or of another epoch
+   * (connect() handles that).
+   */
+  async adoptVaultInfo(info: VaultInfo): Promise<void> {
+    // A read that is under way may carry the older vault-info; taken after this one it would raise a
+    // false rollback guard. A read that starts later returns this one or a newer one.
+    for (let p; (p = this.connecting ?? this.infoRefetch); ) await p.catch(() => undefined);
+    const ring = this.ring;
+    if (!ring || this.tampered || !ring.kvs.includes(info.activeKv)) return;
+    if (!(await ring.verifyVaultInfo(info).catch(() => false))) return;
+    const seen = this.seenStore.load();
+    if (seen && (info.infoRev <= seen.infoRev || info.epoch !== seen.epoch || info.activeKv < seen.activeKv)) return;
+    if (this.connectInfo && info.epoch !== this.connectInfo.epoch) return;
+    this.takeVaultInfo(info, seen);
   }
 
   private markTampered(why: string): void {
@@ -1831,6 +1974,11 @@ export class ShuttleEngine implements Engine {
   private async refetchVaultInfo(): Promise<void> {
     if (this.vaultInfoPending) return;
     this.vaultInfoPending = true;
+    this.infoRefetch = this.refetchNow().finally(() => { this.infoRefetch = null; });
+    return this.infoRefetch;
+  }
+
+  private async refetchNow(): Promise<void> {
     try {
       const got = await this.remote.getVaultInfo();
       const ci = this.connectInfo;
@@ -2081,8 +2229,15 @@ export class ShuttleEngine implements Engine {
     }
   }
 
+  /** One timer; the earliest request wins. */
   private scheduleRetry(ms: number): void {
-    if (this.retryTimer !== null || this.stopped || this.opts.manual) return;
+    if (this.stopped || this.opts.manual) return;
+    const due = this.deps.clock.monotonic() + ms;
+    if (this.retryTimer !== null) {
+      if (due >= this.retryDue) return;
+      this.deps.scheduler.clearTimer(this.retryTimer);
+    }
+    this.retryDue = due;
     this.retryTimer = this.deps.scheduler.setTimer(ms, () => {
       this.retryTimer = null;
       if (!this.connected) void this.ensureConnected();

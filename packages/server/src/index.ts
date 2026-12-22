@@ -4,11 +4,15 @@
 // SHUTTLE_SOURCE_URL, SHUTTLE_MAX_BLOB, SHUTTLE_MAX_PACK, SHUTTLE_MAX_COMMIT_BYTES, SHUTTLE_MAX_COMMIT_OPS,
 // SHUTTLE_MAX_FILE, SHUTTLE_MAX_REQUEST_BODY.
 import { optionsFromEnv } from "./config";
-import { startServer } from "./server";
+import { DataDirError, startServer } from "./server";
 
 export const PACKAGE_NAME = "@shuttle/server";
 
-const server = await startServer(optionsFromEnv());
+const server = await startServer(optionsFromEnv()).catch((e: unknown) => {
+  if (!(e instanceof DataDirError)) throw e;
+  console.error(`shuttle-server ${e.message}`);
+  process.exit(1);
+});
 
 let stopping = false;
 const stop = (sig: string) => {

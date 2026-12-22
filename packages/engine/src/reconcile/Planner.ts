@@ -240,9 +240,11 @@ function decideWithBase(i: PlanInput, fileId: FileId, B: SyncedState): Action {
     return { type: "PULL", row: "C7", fileId: R.fileId, seq: R.seq, path: R.path };
   }
   if (!L) {
-    // A newer head with the base's content at the base's path (an epoch re-create, an echo of a
-    // re-sealed record) is no remote change: the local delete stands, as in S5 (base = the head).
-    if (!rContent && !rMoved) return { type: "PUSH_DELETE", row: "S5", fileId, path: B.path, base: R.seq };
+    // A newer head with the base's content at the base's path is no remote change when it re-states the
+    // base itself: an epoch re-create (no base) or a re-sealed record (committed over B). The local
+    // delete stands, as in S5 (base = the head). Any other such head went through a change or a delete
+    // and back, e.g. a restored version: somebody wants the file, so it wins over the delete (C3).
+    if (!rContent && !rMoved && (R.base === null || R.base === B.version)) return { type: "PUSH_DELETE", row: "S5", fileId, path: B.path, base: R.seq };
     return { type: "PULL", row: "C3", fileId: R.fileId, seq: R.seq, path: R.path, log: LOG.restored };
   }
   if (!lc) {

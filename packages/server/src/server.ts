@@ -11,6 +11,7 @@ import { HOUR_MS, errText } from "./util";
 import { Conn } from "./ws";
 
 export { SERVER_VERSION } from "./server-core";
+export { DataDirError } from "./dataDir";
 export { DEFAULT_SOURCE_URL } from "./config";
 export type { ServerOptions } from "./config";
 
@@ -27,6 +28,7 @@ export interface RunningServer {
   close(): Promise<void>;
 }
 
+/** Rejects with DataDirError, before listening, when the data directory cannot be written. */
 export async function startServer(opts: ServerOptions): Promise<RunningServer> {
   const cfg = resolveConfig(opts);
   const core = new Server(cfg);

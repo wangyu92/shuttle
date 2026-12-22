@@ -27,6 +27,11 @@ import { StatusIcon } from "./ui/StatusIcon";
 import { uiView, type UiView } from "./ui/status";
 import { LogModal } from "./ui/LogModal";
 import { ConfirmModal, GuardModal, TextPreviewModal, UnlockModal } from "./ui/modals";
+import { HistoryModal } from "./ui/HistoryModal";
+import { DeletedFilesModal } from "./ui/DeletedFilesModal";
+import { ChangePasswordModal } from "./ui/ChangePasswordModal";
+import type { RecoveryHost } from "./ui/recovery";
+import { saveOpenEditors, type LeavesLike } from "./platform/openEditors";
 import { ServerWizard } from "./ui/Wizard";
 import { AddDeviceModal } from "./ui/AddDeviceModal";
 import { ShuttleSettingTab } from "./ui/SettingsTab";
@@ -86,11 +91,18 @@ export default class ShuttlePlugin extends Plugin {
       openLog: () => this.openLog(),
       copyDebug: () => this.copyDebug(),
       addDevice: () => this.addDevice(null),
+      openDeleted: () => this.openDeleted(),
+      changePassword: () => this.openChangePassword(),
       lock: () => { void this.session?.lock(); },
       unlock: () => this.openUnlock(),
       reset: () => this.confirmReset(),
     }));
     this.registerCommands();
+    // design §5.8 `fmenu.history`: on files, not on folders.
+    this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+      if (!this.session?.running || "children" in file) return;
+      menu.addItem((i) => i.setTitle(t("fmenu.history")).setIcon("history").onClick(() => this.openHistory(file.path)));
+    }));
 
     this.registerObsidianProtocolHandler("shuttle-enroll", (p: ObsidianProtocolData) => {
       this.openWizard(fromParams(p as unknown as Record<string, string>));
@@ -315,6 +327,45 @@ export default class ShuttlePlugin extends Plugin {
     }).open();
   }
 
+  /** What the history and deleted files views need, or null (with a notice or the unlock dialog) when they cannot work now. */
+  private recoveryHost(): RecoveryHost | null {
+    const s = this.session;
+    if (!s?.running) {
+      new Notice(t(this.store.activeProfile() ? "notice.notRunning" : "status.notConfigured"), 5000);
+      return null;
+    }
+    if (this.isLocked()) {
+      this.openUnlock();
+      return null;
+    }
+    return {
+      history: (ref, o) => s.history(ref, o),
+      readVersion: (id, seq, o) => s.readVersion(id, seq, o),
+      listDeleted: (o) => s.listDeleted(o),
+      restoreVersion: (id, seq, o) => s.restoreVersion(id, seq, o),
+      retention: () => s.retention(),
+      paused: () => s.status()?.status === "paused",
+      saveOpen: (paths) => saveOpenEditors(this.app.workspace as unknown as LeavesLike, paths),
+      notify: (text, ms) => { new Notice(text, ms); },
+    };
+  }
+
+  private openHistory(path: string): void {
+    const host = this.recoveryHost();
+    if (host) new HistoryModal(this.app, host, path, path).open();
+  }
+
+  private openDeleted(): void {
+    const host = this.recoveryHost();
+    if (host) new DeletedFilesModal(this.app, host).open();
+  }
+
+  private openChangePassword(): void {
+    const s = this.session;
+    if (!s) return;
+    new ChangePasswordModal(this.app, { canReset: () => s.canResetPassword(), change: (o) => s.changePassword(o) }).open();
+  }
+
   /** Cutover stage 1 (design §6.2.2): a read-only manifest of this vault, saved as a download (outside the vault). */
   private async exportManifest(): Promise<void> {
     const progress = new Notice(t("notice.manifestProgress", { n: 0 }), 0);
@@ -394,7 +445,8 @@ export default class ShuttlePlugin extends Plugin {
   private showMenu(ev: MouseEvent): void {
     const m = new Menu();
     const v = this.view();
-    const later = ` ${t("menu.suffixLater")}`;
+    const usable = !!this.session?.running && !this.isLocked();
+    const file = this.app.workspace.getActiveFile();
     if (v.state === "notConfigured") {
       m.addItem((i) => i.setTitle(t("menu.setUp")).setIcon("plug").onClick(() => this.openWizard()));
       m.addItem((i) => i.setTitle(t("menu.openLog")).setIcon("align-left").onClick(() => this.openLog()));
@@ -405,9 +457,9 @@ export default class ShuttlePlugin extends Plugin {
     const paused = this.session?.status()?.status === "paused" && !this.isLocked();
     m.addItem((i) => i.setTitle(paused ? t("menu.resume") : t("menu.pause")).setIcon(paused ? "circle-play" : "circle-pause")
       .setDisabled(!this.session?.running || this.isLocked()).onClick(() => (paused ? this.resume() : this.pause())));
-    m.addItem((i) => i.setTitle(t("menu.versionHistory") + later).setIcon("history").setDisabled(true));
+    m.addItem((i) => i.setTitle(t("menu.versionHistory")).setIcon("history").setDisabled(!usable || !file).onClick(() => { if (file) this.openHistory(file.path); }));
     m.addItem((i) => i.setTitle(t("menu.openLog")).setIcon("align-left").onClick(() => this.openLog()));
-    m.addItem((i) => i.setTitle(t("menu.deletedFiles") + later).setIcon("trash-2").setDisabled(true));
+    m.addItem((i) => i.setTitle(t("menu.deletedFiles")).setIcon("trash-2").setDisabled(!usable).onClick(() => this.openDeleted()));
     m.addItem((i) => i.setTitle(t("menu.settings")).setIcon("cog").onClick(() => this.openSettings()));
     m.addSeparator();
     if (v.state === "locked") m.addItem((i) => i.setTitle(t("menu.unlock")).setIcon("lock-open").onClick(() => this.openUnlock()));
@@ -436,6 +488,16 @@ export default class ShuttlePlugin extends Plugin {
     this.addCommand({ id: "open-settings", name: t("cmd.settings"), callback: () => this.openSettings() });
     this.addCommand({ id: "set-up", name: t("cmd.setUp"), callback: () => this.openWizard() });
     this.addCommand({ id: "unlock", name: t("cmd.unlock"), checkCallback: (c) => { if (!running() || !this.isLocked()) return false; if (!c) this.openUnlock(); return true; } });
+    this.addCommand({
+      id: "version-history", name: t("cmd.versionHistory"),
+      checkCallback: (c) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!running() || this.isLocked() || !file) return false;
+        if (!c) this.openHistory(file.path);
+        return true;
+      },
+    });
+    this.addCommand({ id: "deleted-files", name: t("cmd.deletedFiles"), callback: () => this.openDeleted() });
     this.addCommand({ id: "copy-debug", name: t("cmd.copyDebug"), callback: () => this.copyDebug() });
     this.addCommand({ id: "export-manifest", name: t("cmd.exportManifest"), callback: () => void this.exportManifest() });
     this.addCommand({ id: "add-device", name: t("cmd.addDevice"), checkCallback: (c) => { if (!running() || !this.session?.adapter) return false; if (!c) this.addDevice(null); return true; } });

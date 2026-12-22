@@ -22,10 +22,19 @@ export function tzOffset(ts: number): string {
   return `${s}${pad(Math.floor(Math.abs(m) / 60))}:${pad(Math.abs(m) % 60)}`;
 }
 
-/** The rendered message of a log entry (params redacted). */
+export function humanSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const u = ["KB", "MB", "GB", "TB"];
+  let v = bytes / 1024;
+  let i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(v < 10 ? 1 : 0)} ${u[i]}`;
+}
+
+/** The rendered message of a log entry (params redacted; `time` is a timestamp in ms). */
 export function logMessage(e: LogEntry): string {
   const params: Record<string, string | number | boolean | null> = {};
-  for (const [k, v] of Object.entries(e.params)) params[k] = typeof v === "string" ? redact(v) : v;
+  for (const [k, v] of Object.entries(e.params)) params[k] = typeof v === "string" ? redact(v) : k === "time" && typeof v === "number" ? localTime(v) : v;
   return t(e.key, params);
 }
 

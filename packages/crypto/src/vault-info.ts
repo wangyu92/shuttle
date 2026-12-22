@@ -231,16 +231,45 @@ async function reunlockRaw(pass: string, info: VaultInfo, o: UnlockOptions): Pro
   return vmks;
 }
 
+/** The KDF of the next vault-info: fresh salt, never fewer iterations than now (§4.11.1). */
+function nextKdf(info: VaultInfo, kdf?: Partial<Kdf>): Kdf {
+  return newKdf(kdf ?? { alg: info.kdf.alg, ...(info.kdf.alg === "PBKDF2-SHA256" ? { iter: Math.max(info.kdf.iter, PBKDF2_DEFAULT_ITER) } : {}) } as Partial<Kdf>);
+}
+
+/** Same VMKs and activeKv under a new salt and KEK, infoRev+1, new MAC. Zeroes `vmks`, also on failure. */
+async function rewrapAll(info: VaultInfo, vmks: Map<number, Uint8Array>, newPass: string, kdf: Partial<Kdf> | undefined, o: KeyringOptions): Promise<VaultInfo> {
+  try {
+    const k = nextKdf(info, kdf);
+    const keys = await wrapAll(k, newPass, info.vaultId, vmks, info.keys);
+    const { infoMac: _m, ...rest } = info;
+    return (await seal({ ...rest, kdf: k, keys, infoRev: info.infoRev + 1 }, vmks, o)).info;
+  } finally {
+    for (const v of vmks.values()) v.fill(0);
+  }
+}
+
 /** §4.11.1: requires the current passphrase even when cached; new salt and KEK; rewraps every kv. */
 export async function changePassphrase(_ring: SxKeyring, info: VaultInfo, oldPass: string, newPass: string, kdf?: Partial<Kdf>, o: UnlockOptions = {}): Promise<VaultInfo> {
   assertNewPassphrase(newPass);
-  const vmks = await reunlockRaw(oldPass, info, o);
-  const k = newKdf(kdf ?? { alg: info.kdf.alg, ...(info.kdf.alg === "PBKDF2-SHA256" ? { iter: Math.max(info.kdf.iter, PBKDF2_DEFAULT_ITER) } : {}) } as Partial<Kdf>);
-  const keys = await wrapAll(k, newPass, info.vaultId, vmks, info.keys);
-  const { infoMac: _m, ...rest } = info;
-  const out = await seal({ ...rest, kdf: k, keys, infoRev: info.infoRev + 1 }, vmks, o);
-  for (const v of vmks.values()) v.fill(0);
-  return out.info;
+  return rewrapAll(info, await reunlockRaw(oldPass, info, o), newPass, kdf, o);
+}
+
+/**
+ * The same change without the current passphrase, from a device that still holds the keys ("I forgot
+ * the password"). `info` is the live vault-info: it is validated with the cached keys first (key check,
+ * MAC, rollback against `seen`). Locked when any key version of the vault is missing from the cache:
+ * a kv that is not rewrapped would be unreadable for every device that joins later. UpdateRequired
+ * when the vault-info asks for features this build does not know (it must not rewrite them).
+ */
+export async function changePassphraseFromCache(cache: CachedSecrets, info: VaultInfo, seen: Seen | null, newPass: string, kdf?: Partial<Kdf>, o: KeyringOptions = {}): Promise<VaultInfo> {
+  assertNewPassphrase(newPass);
+  const { pullOnly } = await fromCache(cache, info, seen, o);
+  if (pullOnly || info.unlockRequires.some((r) => !KNOWN_UNLOCK_REQUIRES.has(r))) throw new CryptoError("UpdateRequired", "the vault-info uses features this build does not know");
+  const missing = info.keys.find((k) => cache.kvs[k.kv] === undefined);
+  if (missing) throw new CryptoError("Locked", `kv ${missing.kv} not cached`);
+  const vmks = new Map<number, Uint8Array>();
+  for (const k of info.keys) vmks.set(k.kv, fromB64uLen(cache.kvs[k.kv] as string, 32));
+  return rewrapAll(info, vmks, newPass, kdf, o);
 }
 
 /** §4.11.4 step 2: new VMK_{n+1} active, old active -> decrypt-only, new salt and KEK. */

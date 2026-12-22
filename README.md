@@ -1,10 +1,10 @@
 # Shuttle
 
-End-to-end encrypted sync for Obsidian vaults through your own server or S3-compatible storage.
-The goal is feature, performance and usability parity with Obsidian Sync, plus support for more than one kind of remote.
+End-to-end encrypted sync for Obsidian vaults through your own server.
+The goal is feature, performance and usability parity with Obsidian Sync.
 
 Status: early release (0.1). The plugin and server work end to end, but keep a backup of your vault while you try it.
-S3-compatible storage works in the engine and the command-line client but is not in the plugin's setup screens yet.
+Syncing through S3-compatible storage without a server is planned but not implemented yet.
 
 ## How it works
 
@@ -32,6 +32,27 @@ Pick one way to get HTTPS:
 | You already run a reverse proxy (nginx, Traefik, Synology DSM, Tailscale serve) | `docker compose up -d`, then proxy your HTTPS address to `127.0.0.1:8787` with WebSocket upgrade allowed |
 | Private network only (for example Tailscale) | `docker compose up -d`, then `tailscale serve --bg 8787` gives the server an HTTPS address inside your tailnet |
 
+To check the address, open `https://<your address>/v1/health` in a browser on another device. It should show `"ok":true`.
+
+### Tailscale, step by step
+
+No domain and no open ports are needed, but every device that syncs must run Tailscale.
+
+1. Install Tailscale on the server and on your devices, and sign in to the same tailnet.
+2. In the Tailscale admin console, on the DNS page, turn on MagicDNS and HTTPS certificates.
+3. In `.env`, set `SHUTTLE_PUBLIC_URL` to the server's tailnet address, for example `https://myserver.tail1234.ts.net`.
+4. Run `docker compose up -d`, then `tailscale serve --bg 8787`. `tailscale serve status` shows the address. It keeps working after a reboot.
+
+### Synology DSM 7, step by step
+
+You need Container Manager (or the older Docker package), SSH access, and a host name that points at your NAS. On DSM, `docker` commands usually need `sudo`.
+
+1. Over SSH, make a `shuttle` folder inside your `docker` shared folder, download the files above into it, set `SHUTTLE_PUBLIC_URL` in `.env`, and run `sudo docker compose up -d`. Do not use the `https` profile: DSM already uses ports 80 and 443.
+2. Control Panel > Login Portal > Advanced > Reverse Proxy > Create. Source: `HTTPS`, your host name, port `443`. Destination: `HTTP`, `localhost`, port `8787`.
+3. In the same rule, open **Custom Header** and choose Create > **WebSocket**. Without it, change notifications cannot connect.
+4. Control Panel > Security > Certificate: add a certificate for the host name (Let's Encrypt works), then under **Settings** assign it to the reverse proxy rule.
+5. To sync away from home, forward port 443 on your router to the NAS.
+
 ## 2. First device: set up the server from Obsidian
 
 A new server has no account. It prints a one-time setup code in its log:
@@ -51,7 +72,9 @@ Scan the QR code with the new device, or paste the link or code into **Set up** 
 
 ## Installing the plugin
 
-Install Shuttle from the community plugin list in Obsidian once it is listed. Until then, install it with [BRAT](https://github.com/TfTHacker/obsidian42-brat): add the repository `wangyu92/shuttle`.
+In Obsidian: Settings > Community plugins > Browse, search for **Shuttle**, then install and enable it.
+
+To try pre-release versions, use [BRAT](https://github.com/TfTHacker/obsidian42-brat) and add the repository `wangyu92/shuttle`.
 
 ## Server administration
 
@@ -65,7 +88,32 @@ docker compose exec shuttle shuttle-admin devices list
 docker compose exec shuttle shuttle-admin devices revoke <deviceId>
 ```
 
-Back up the whole `shuttle-data` volume with the server stopped (`docker compose stop shuttle`). The server also keeps a daily copy of its database (7 days) under `/data/backups`; that copy does not include the encrypted file contents in `/data/vaults`.
+### Back up
+
+Copy the data with the server stopped. Devices keep working offline and catch up when it is back.
+
+```sh
+docker compose stop shuttle
+docker compose cp shuttle:/data ./shuttle-backup-$(date +%Y%m%d)
+docker compose start shuttle
+```
+
+The server also keeps a daily copy of its database (7 days) under `/data/backups`. That copy does not include the encrypted file contents in `/data/vaults`, so it is not a full backup.
+Your encryption password is not in any backup, and the server cannot recover it.
+
+### Update
+
+Server versions are the `server-v*` tags in this repository; they are separate from plugin versions.
+
+1. Make a backup as above.
+2. In `.env`, set `SHUTTLE_VERSION` to the new version, for example `SHUTTLE_VERSION=0.2.0`.
+3. Run:
+
+```sh
+docker compose pull shuttle
+docker compose up -d shuttle
+docker compose exec shuttle shuttle-admin status
+```
 
 ## What is in this repo
 

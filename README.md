@@ -136,4 +136,4 @@ docker compose exec shuttle shuttle-admin status
 
 ## License
 
-MIT for everything except `packages/server`, which is AGPL-3.0-only. See `LICENSE-MIT`, `LICENSE-AGPL` and `NOTICE.md`.
+MIT for everything except `packages/server`, which is AGPL-3.0-only. See `LICENSE`, `LICENSE-AGPL` and `NOTICE.md`.

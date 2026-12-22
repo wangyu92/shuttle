@@ -5,7 +5,7 @@ Shuttle is licensed per package:
 | Package | License |
 |---|---|
 | `packages/server` (`@shuttle/server`) | AGPL-3.0-only, see `LICENSE-AGPL` |
-| all other packages (`shuttle` plugin, `@shuttle/engine`, `@shuttle/protocol`, `@shuttle/crypto`, `@shuttle/adapter-server`, `@shuttle/adapter-s3`, `@shuttle/headless`, `@shuttle/testkit`, `@shuttle/sim`, `@shuttle/spike`) | MIT, see `LICENSE-MIT` |
+| all other packages (`shuttle` plugin, `@shuttle/engine`, `@shuttle/protocol`, `@shuttle/crypto`, `@shuttle/adapter-server`, `@shuttle/adapter-s3`, `@shuttle/headless`, `@shuttle/testkit`, `@shuttle/sim`, `@shuttle/spike`) | MIT, see `LICENSE` |
 
 Each package also carries its own `LICENSE` file.
 
